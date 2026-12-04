@@ -49,6 +49,11 @@ pub(crate) struct State {
     pub no_front_sink: bool,
     /// What `pw-link -l` prints.
     pub links: String,
+    /// AcerUltraX's router: `None` is not simulated; `Some(true)` follows a real device made the
+    /// default (links its output there and puts its own sink back as the default);
+    /// `Some(false)` is a router that stopped following (it watches a WirePlumber that was
+    /// restarted) until AcerUltraX is restarted.
+    pub router: Option<bool>,
     pub card_missing_from_long_list: bool,
     pub default_sink: String,
     pub sink_inputs: Vec<String>,
@@ -103,6 +108,7 @@ impl FakeSystem {
                 extra_sinks: Vec::new(),
                 no_front_sink: false,
                 links: String::new(),
+                router: None,
                 card_missing_from_long_list: false,
                 default_sink: "acerultrax_sink".into(),
                 sink_inputs: Vec::new(),
@@ -249,6 +255,7 @@ impl State {
             ["get-default-source"] => format!("{}\n", self.default_source),
             ["set-default-sink", name] => {
                 self.default_sink = (*name).to_owned();
+                self.route();
                 String::new()
             }
             ["set-default-source", name] => {
@@ -287,7 +294,20 @@ impl State {
         String::new()
     }
 
+    /// What a following AcerUltraX router does with the default.
+    fn route(&mut self) {
+        let d = self.default_sink.clone();
+        if self.router == Some(true) && (d.starts_with("alsa_output.") || d.starts_with("bluez_output.")) {
+            self.links = format!("acerultrax_output:output_FL\n  |-> {d}:playback_FL\n");
+            self.default_sink = "acerultrax_sink".into();
+        }
+    }
+
     fn systemctl(&mut self, args: &[&str]) -> String {
+        if args == ["--user", "try-restart", "acerultrax.service"] && self.router.is_some() {
+            self.router = Some(true);
+            self.route();
+        }
         if args == ["--user", "restart", "wireplumber.service"] {
             self.restarted += 1;
             if self.restart_fixes {

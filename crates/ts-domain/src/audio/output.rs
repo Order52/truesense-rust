@@ -173,8 +173,10 @@ impl Audio {
     ///
     /// Two quick presses must not interleave, so the whole cycle runs under a file lock.
     pub fn output_cycle(&self) -> Result<String, AudioError> {
-        let _lock = FileLock::exclusive(&self.paths.output_lock)?;
+        // The popups stay silenced for a moment after the switch (the shell would announce every
+        // device change); the lock is let go first, so the next press does not wait for that.
         let _quiet = self.quiet();
+        let _lock = FileLock::exclusive(&self.paths.output_lock)?;
         self.cycle()
     }
 
@@ -224,6 +226,9 @@ impl Audio {
         };
         let target = target.ok_or(AudioError::NoSink)?;
         self.run("pactl", &["set-default-sink", &target]);
+        if dts {
+            self.dts_follow(&target);
+        }
         // The playing apps (never AcerUltraX's own streams or a filter's output). Without
         // AcerUltraX they are moved over. With it they are unpinned instead: an app moved by hand
         // once stays pinned to that device (PipeWire remembers it), and AcerUltraX takes a pinned
@@ -242,14 +247,47 @@ impl Audio {
         Ok(label)
     }
 
+    /// Makes sure AcerUltraX's output really went to `target`. AcerUltraX follows a new default by
+    /// watching WirePlumber's settings; once WirePlumber restarted (a sound repair, an update, by
+    /// hand) it went on watching the old ones and followed nothing any more, so F5 changed the
+    /// default and the sound stayed where it was. Then AcerUltraX is restarted (it starts on the
+    /// default, which is `target` by now) and `target` is picked once more. Answers whether the
+    /// sound reached `target`.
+    fn dts_follow(&self, target: &str) -> bool {
+        if self.dts_reached(target) {
+            return true;
+        }
+        self.run("systemctl", &["--user", "try-restart", "acerultrax.service"]);
+        for _ in 0..FOLLOW_POLLS * 4 {
+            if self.sinks().iter().any(|n| n == FRONT_SINK) {
+                break;
+            }
+            self.clock.sleep(FOLLOW_POLL);
+        }
+        self.run("pactl", &["set-default-sink", target]);
+        self.dts_reached(target)
+    }
+
+    /// Whether AcerUltraX's output is linked to `target`, waiting up to two seconds.
+    fn dts_reached(&self, target: &str) -> bool {
+        for i in 0..FOLLOW_POLLS {
+            if linked_device(&self.out("pw-link", &["-l"]), DTS_PORT).as_deref() == Some(target) {
+                return true;
+            }
+            if i + 1 < FOLLOW_POLLS {
+                self.clock.sleep(FOLLOW_POLL);
+            }
+        }
+        false
+    }
+
     /// The stop sound goes to now: the default when it is a real device; through AcerUltraX or a
     /// filter, the device AcerUltraX's output is linked to; the laptop's card as its active output.
     /// `None` when it cannot be told (the cycle then starts from the speakers).
     fn current_stop(&self, others: &[String]) -> Option<String> {
         let mut device = self.default_sink();
         if !is_real_output(&device) {
-            device = linked_device(&self.out("pw-link", &["-l"]), "acerultrax_output:output_FL")
-                .unwrap_or_default();
+            device = linked_device(&self.out("pw-link", &["-l"]), DTS_PORT).unwrap_or_default();
         }
         if device.contains(CARD_MATCH) {
             let active = self.output_status().ok()?.active;
@@ -261,6 +299,13 @@ impl Audio {
         others.contains(&device).then_some(device)
     }
 }
+
+/// AcerUltraX's first output port: the device it is linked to is where the sound goes.
+const DTS_PORT: &str = "acerultrax_output:output_FL";
+/// How often, and how long apart, the cycle looks whether AcerUltraX followed (2 s in all; it
+/// takes about 450 ms on the PH16-71).
+const FOLLOW_POLLS: u32 = 40;
+const FOLLOW_POLL: Duration = Duration::from_millis(50);
 
 /// A sink that is a device sound ends up on: any ALSA output (the laptop, USB headsets and
 /// speakers, a controller's speaker, HDMI) or Bluetooth output. Filters (Purified Voice) and the
@@ -468,6 +513,33 @@ mod tests {
         assert_eq!(rig.osd.quiet_depth(), 0);
         let shown = rig.shown();
         assert!(shown.iter().all(|s| !s.contains("hdmi") && !s.contains("Purified")), "{shown:?}");
+    }
+
+    #[test]
+    fn f5_moves_the_sound_even_when_acerultrax_stopped_following() {
+        // A healthy AcerUltraX follows at once and is left alone.
+        let rig = Rig::new(false);
+        rig.sys.state().extra_sinks = vec![USB_HEADSET.into(), DUALSENSE.into()];
+        rig.sys.state().router = Some(true);
+        rig.sys.state().links = format!("acerultrax_output:output_FL\n  |-> {HW_SPEAKER}:playback_FL\n");
+        assert_eq!(rig.audio.output_cycle().unwrap(), format!("Sink {USB_HEADSET}"));
+        assert_eq!(linked_device(&rig.sys.state().links, DTS_PORT).as_deref(), Some(USB_HEADSET));
+        assert_eq!(rig.sys.state().default_sink, "acerultrax_sink");
+        assert!(!rig.sys.did(&["systemctl"]), "{:?}", rig.sys.sent());
+
+        // After a WirePlumber restart it watched the old one and F5 changed nothing: now
+        // AcerUltraX is restarted and the sound reaches the device picked.
+        rig.sys.state().router = Some(false);
+        assert_eq!(rig.audio.output_cycle().unwrap(), format!("Sink {DUALSENSE}"));
+        assert_eq!(linked_device(&rig.sys.state().links, DTS_PORT).as_deref(), Some(DUALSENSE));
+        assert_eq!(rig.sys.state().default_sink, "acerultrax_sink");
+        assert_eq!(rig.sys.count(&["systemctl", "--user", "try-restart", "acerultrax.service"]), 1);
+        assert_eq!(rig.sys.state().router, Some(true));
+
+        // And it goes on round: the speakers next, without another restart.
+        assert_eq!(rig.audio.output_cycle().unwrap(), "Laptop speakers");
+        assert_eq!(linked_device(&rig.sys.state().links, DTS_PORT).as_deref(), Some(HW_SPEAKER));
+        assert_eq!(rig.sys.count(&["systemctl", "--user", "try-restart", "acerultrax.service"]), 1);
     }
 
     #[test]

@@ -19,7 +19,12 @@ use super::{Audio, AudioError, CARD_MATCH};
 
 /// The moments after login at which [`Audio::autorepair`] looks: the card is probed a few seconds
 /// after boot, and WirePlumber may be slow on a busy session.
-pub const DEFAULT_REPAIR_DELAYS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(90)];
+pub const DEFAULT_REPAIR_DELAYS: [Duration; 4] =
+    [Duration::from_secs(20), Duration::from_secs(90), Duration::from_secs(240), Duration::from_secs(600)];
+/// How long a login repair waits for the output after WirePlumber was restarted. With the user's
+/// services started at boot (lingering), WirePlumber can sit for half a minute until the login
+/// is done before it looks at the card, longer than a repair's own wait.
+const LATE_SINK_WAIT: Duration = Duration::from_secs(40);
 
 /// The verdict on the sound card. Which fields exist (and appear in the JSON) depends on the
 /// verdict, as in the Python edition.
@@ -169,6 +174,19 @@ impl Audio {
         false
     }
 
+    /// Whether the output turns up within [`LATE_SINK_WAIT`] (a WirePlumber still waiting for the
+    /// login); a stop ends the wait at once.
+    fn late_sink(&self, stop: &AtomicBool) -> bool {
+        let end = self.clock.now() + LATE_SINK_WAIT;
+        while self.clock.now() < end && !stop.load(Ordering::Relaxed) {
+            self.clock.pause(Duration::from_secs(1), stop);
+            if self.sound_state().is_ok_and(|s| s.is_ok()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Brings the sound output back: if the card still offers its HiFi profiles, pick one;
     /// otherwise restart WirePlumber so that it probes the card again (it then restores the saved
     /// profile). It verifies that a hardware sink exists afterwards, never forces a profile the card
@@ -194,6 +212,11 @@ impl Audio {
         }
         self.run("systemctl", &["--user", "restart", "wireplumber.service"]);
         steps.push("restarted WirePlumber so it probes the sound card again".to_owned());
+        // AcerUltraX keeps watching the WirePlumber it started with and would stop following the
+        // output picked (F5) for good; it starts again with the new one.
+        if self.has_dts() {
+            self.run("systemctl", &["--user", "try-restart", "acerultrax.service"]);
+        }
         if !self.wait_for_sink(options) {
             if let SoundState::Broken { card, hifi_offered: true, .. } = current(self) {
                 select_speakers(&card, &mut steps);
@@ -204,9 +227,10 @@ impl Audio {
         Ok(RepairResult { fixed: state.is_ok(), changed: true, steps, state })
     }
 
-    /// Run from the login audio service: a few checks after login (the delays are measured from the
-    /// start), and a repair when the output is missing. Like the Python edition it acts at most
-    /// once: the later checks only run when an earlier one could not be made.
+    /// Run from the login audio service: checks after login (the delays are measured from the
+    /// start) and a repair when the output is missing. A repair that did not work is tried again
+    /// at the next check: at boot the sound card can come up without its speaker profile, and
+    /// WirePlumber only finds it again once the login is done. Once the output is there it stops.
     pub fn autorepair(&self, delays: &[Duration], stop: &AtomicBool) {
         let mut previous = Duration::ZERO;
         for delay in delays {
@@ -227,12 +251,13 @@ impl Audio {
             }
             match self.repair(RepairOptions::default()) {
                 Ok(r) => {
-                    let verdict = if r.fixed { "FIXED" } else { "still missing" };
+                    let fixed = r.fixed || self.late_sink(stop);
+                    let verdict = if fixed { "FIXED" } else { "still missing (tried again later)" };
                     self.log(&format!("sound output was missing: {}: {verdict}", r.steps.join("; ")));
-                    if r.fixed {
+                    if fixed {
                         self.say("Sound output repaired", "audio");
+                        return;
                     }
-                    return;
                 }
                 Err(e) => self.log(&format!("sound check failed: {e}")),
             }
@@ -399,7 +424,7 @@ mod tests {
         rig.audio.autorepair(&[Duration::from_secs(1), Duration::from_secs(2)], &stop);
         assert_eq!(rig.sys.state().profile, HIFI_SPEAKERS);
         assert_eq!(rig.shown(), ["audio: Sound output repaired"]);
-        assert_eq!(rig.sys.count(&["systemctl"]), 1, "repaired once, not again at the second moment");
+        assert_eq!(rig.sys.state().restarted, 1, "repaired once, not again at the second moment");
         assert_eq!(rig.clock.sleeps.lock().unwrap()[0], Duration::from_secs(1));
         assert!(rig.log_lines()[0].starts_with("sound output was missing: restarted WirePlumber"));
         assert!(rig.log_lines()[0].ends_with(": FIXED"));
@@ -436,7 +461,7 @@ mod tests {
         let rig = Rig::new(true);
         rig.audio.autorepair(&DEFAULT_REPAIR_DELAYS, &stop);
         assert!(rig.sys.sent().iter().all(|c| !c.starts_with("systemctl")));
-        assert_eq!(DEFAULT_REPAIR_DELAYS, [Duration::from_secs(20), Duration::from_secs(90)]);
+        assert_eq!(DEFAULT_REPAIR_DELAYS.map(|d| d.as_secs()), [20, 90, 240, 600]);
     }
 
     #[test]
@@ -446,6 +471,39 @@ mod tests {
         rig.sys.state().restart_fixes = false;
         rig.audio.autorepair(&[Duration::from_secs(1)], &stop);
         assert!(rig.shown().is_empty());
-        assert!(rig.log_lines()[0].ends_with(": still missing"), "{:?}", rig.log_lines());
+        assert!(rig.log_lines()[0].ends_with(": still missing (tried again later)"), "{:?}", rig.log_lines());
+    }
+
+    #[test]
+    fn a_login_repair_that_did_not_work_is_tried_again_at_the_next_check() {
+        // At boot WirePlumber can come up without the speaker profile and find it only once the
+        // login is done: the first repair fails, the next one works.
+        let stop = AtomicBool::new(false);
+        let rig = Rig::new(true);
+        rig.sys.state().restart_fixes = false;
+        let sys = rig.sys.clone();
+        rig.clock.on_sleep(move |d| {
+            if d >= Duration::from_secs(60) {
+                sys.state().restart_fixes = true; // the login is done by the second check
+            }
+        });
+        rig.audio.autorepair(&[Duration::from_secs(20), Duration::from_secs(90)], &stop);
+        assert_eq!(rig.sys.state().restarted, 2);
+        assert_eq!(rig.sys.state().profile, HIFI_SPEAKERS);
+        assert_eq!(rig.shown(), ["audio: Sound output repaired"]);
+        assert!(rig.log_lines()[0].ends_with("(tried again later)"), "{:?}", rig.log_lines());
+        assert!(rig.log_lines()[1].ends_with(": FIXED"), "{:?}", rig.log_lines());
+    }
+
+    #[test]
+    fn a_wireplumber_restart_takes_acerultrax_along() {
+        // AcerUltraX keeps watching the WirePlumber it started with; left alone it stops
+        // following the output picked with F5.
+        let rig = Rig::new(true);
+        rig.audio.repair(quick()).unwrap();
+        let sent = rig.sys.sent();
+        let wp = sent.iter().position(|c| c == "systemctl --user restart wireplumber.service").unwrap();
+        let dts = sent.iter().position(|c| c == "systemctl --user try-restart acerultrax.service").unwrap();
+        assert!(dts > wp, "{sent:?}");
     }
 }
